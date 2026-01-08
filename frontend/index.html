@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud Project Frontend</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Arial, sans-serif; margin: 40px; }
+    button { padding: 10px 14px; cursor: pointer; }
+    pre { background: #f4f4f4; padding: 12px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Frontend działa ✅</h1>
+  <p>Kliknij i sprawdź, czy frontend dogaduje się z backendem.</p>
+
+  <button id="btn">Sprawdź /health</button>
+  <pre id="out">Kliknij przycisk...</pre>
+
+  <script>
+    const out = document.getElementById('out');
+    document.getElementById('btn').addEventListener('click', async () => {
+      out.textContent = 'Ładowanie...';
+      try {
+        const res = await fetch('/api/health');
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (e) {
+        out.textContent = 'Błąd: ' + e;
+      }
+    });
+  </script>
+</body>
+</html>
