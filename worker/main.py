@@ -5,53 +5,45 @@ from datetime import datetime
 
 from kafka import KafkaConsumer
 from kafka.errors import NoBrokersAvailable
+
 from sqlalchemy import create_engine, text
 
+DB_HOST = os.getenv("DB_HOST", "db")
+DB_PORT = int(os.getenv("DB_PORT", "5432"))
+DB_NAME = os.getenv("DB_NAME", "appdb")
+DB_USER = os.getenv("DB_USER", "app")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "app")
 
-# ===== ENV =====
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://app:app@db:5432/appdb")
-KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "redpanda:9092")
-KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "orders")
-KAFKA_GROUP_ID = os.getenv("KAFKA_GROUP_ID", "order-worker-final")
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "redpanda:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "tasks")
+KAFKA_GROUP_ID = os.getenv("KAFKA_GROUP_ID", "task-worker-v1")
 
-
-# ===== DB =====
+DATABASE_URL = f"postgresql+psycopg2://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 
-
-def wait_for_db(timeout_sec: int = 60) -> None:
-    deadline = time.time() + timeout_sec
+def wait_for_db():
     while True:
         try:
             with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
+                conn.execute(text("SELECT 1;"))
             print("Connected to DB ✅", flush=True)
             return
         except Exception:
-            if time.time() > deadline:
-                raise RuntimeError("DB not ready")
             print("DB not ready yet. Retrying in 2s...", flush=True)
             time.sleep(2)
 
-
-def ensure_tables() -> None:
+def ensure_tables():
     with engine.begin() as conn:
-        conn.execute(
-            text(
-                """
-                CREATE TABLE IF NOT EXISTS order_events (
-                    id SERIAL PRIMARY KEY,
-                    order_id INTEGER NOT NULL,
-                    event_type TEXT NOT NULL,
-                    payload JSONB NOT NULL,
-                    created_at TIMESTAMP NOT NULL
-                );
-                """
-            )
-        )
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS task_events (
+                id SERIAL PRIMARY KEY,
+                task_id INT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload JSONB NOT NULL,
+                created_at TIMESTAMP NOT NULL
+            );
+        """))
 
-
-# ===== KAFKA =====
 def connect_consumer() -> KafkaConsumer:
     while True:
         try:
@@ -63,53 +55,43 @@ def connect_consumer() -> KafkaConsumer:
                 auto_offset_reset="earliest",
                 enable_auto_commit=True,
                 group_id=KAFKA_GROUP_ID,
+                request_timeout_ms=30000,
+                api_version_auto_timeout_ms=30000,
             )
             print("Connected to Kafka ✅", flush=True)
             return consumer
         except NoBrokersAvailable:
-            print("Kafka not ready yet. Retrying in 2s...", flush=True)
+            print("Kafka not ready yet (NoBrokersAvailable). Retrying in 2s...", flush=True)
             time.sleep(2)
 
-
-# ===== WORKER =====
-def consume() -> None:
+def consume():
     consumer = connect_consumer()
-
     for msg in consumer:
         payload = msg.value
-        print(f"RECEIVED: {payload}", flush=True)
-
         event_type = payload.get("event_type", "unknown")
-        order_id = int(payload.get("order_id", 0))
+        task_id = int(payload.get("task_id", 0))
         created_at = datetime.utcnow()
+
+        print(f"RECEIVED: {payload}", flush=True)
 
         try:
             with engine.begin() as conn:
                 conn.execute(
-                    text(
-                        """
-                        INSERT INTO order_events (order_id, event_type, payload, created_at)
-                        VALUES (:oid, :etype, :payload, :created_at)
-                        """
-                    ),
+                    text("""
+                        INSERT INTO task_events (task_id, event_type, payload, created_at)
+                        VALUES (:tid, :etype, CAST(:payload AS jsonb), :created_at)
+                    """),
                     {
-                        "oid": order_id,
+                        "tid": task_id,
                         "etype": event_type,
                         "payload": json.dumps(payload),
                         "created_at": created_at,
                     },
                 )
-
-            print(
-                f"Saved event for order_id={order_id}, type={event_type}",
-                flush=True,
-            )
-
+            print(f"Saved event for task_id={task_id}, type={event_type}", flush=True)
         except Exception as e:
             print(f"ERROR saving event: {e}", flush=True)
 
-
-# ===== MAIN =====
 if __name__ == "__main__":
     wait_for_db()
     ensure_tables()

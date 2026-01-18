@@ -1,124 +1,149 @@
 import os
 import json
+import time
 from datetime import datetime
+from typing import Any, Dict, List
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import OperationalError
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 from kafka import KafkaProducer
+from kafka.errors import NoBrokersAvailable
 
-app = FastAPI()
+DB_HOST = os.getenv("DB_HOST", "db")
+DB_PORT = int(os.getenv("DB_PORT", "5432"))
+DB_NAME = os.getenv("DB_NAME", "appdb")
+DB_USER = os.getenv("DB_USER", "app")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "app")
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://app:app@db:5432/appdb")
-KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
-KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "orders")
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "redpanda:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "tasks")
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+app = FastAPI(title="To-Do Backend API")
 
-producer = None
+class TaskCreate(BaseModel):
+    title: str
 
-def init_db():
-  with engine.begin() as conn:
-    conn.execute(text("""
-      CREATE TABLE IF NOT EXISTS orders (
-        id SERIAL PRIMARY KEY,
-        customer_name TEXT NOT NULL,
-        created_at TIMESTAMP NOT NULL
-      );
-    """))
-    conn.execute(text("""
-      CREATE TABLE IF NOT EXISTS order_events (
-        id SERIAL PRIMARY KEY,
-        order_id INT NOT NULL,
-        event_type TEXT NOT NULL,
-        payload JSONB NOT NULL,
-        created_at TIMESTAMP NOT NULL
-      );
-    """))
+def db_conn():
+    return psycopg2.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        cursor_factory=RealDictCursor,
+    )
+
+def wait_for_db(timeout_s: int = 60) -> None:
+    start = time.time()
+    while True:
+        try:
+            with db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1;")
+            print("Connected to DB ✅", flush=True)
+            return
+        except Exception as e:
+            if time.time() - start > timeout_s:
+                raise RuntimeError(f"DB not ready after {timeout_s}s: {e}")
+            print("DB not ready yet. Retrying in 2s...", flush=True)
+            time.sleep(2)
+
+def ensure_tables():
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id SERIAL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS task_events (
+                    id SERIAL PRIMARY KEY,
+                    task_id INT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload JSONB NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                );
+            """)
+        conn.commit()
+
+def get_producer():
+    try:
+        return KafkaProducer(
+            bootstrap_servers=KAFKA_BOOTSTRAP,
+            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+            acks="all",
+            retries=5,
+        )
+    except NoBrokersAvailable:
+        return None
 
 @app.on_event("startup")
-def on_startup():
-  global producer
-
-  # czekamy na DB
-  for _ in range(20):
-    try:
-      init_db()
-      break
-    except OperationalError:
-      import time
-      time.sleep(1)
-  else:
-    raise RuntimeError("Database not ready after retries")
-
-  # próbujemy podłączyć Kafkę (może startować chwilę dłużej)
-  for _ in range(30):
-    try:
-      producer = KafkaProducer(
-        bootstrap_servers=KAFKA_BOOTSTRAP,
-        value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-      )
-      return
-    except Exception:
-      import time
-      time.sleep(1)
-
-  # jeśli Kafka nie wstanie, backend nadal działa (ale bez eventów)
-  producer = None
+def startup():
+    wait_for_db()
+    ensure_tables()
 
 @app.get("/health")
 def health():
-  return {"status": "ok", "kafka": producer is not None}
+    producer = get_producer()
+    return {"status": "ok", "kafka": producer is not None}
 
-class OrderCreate(BaseModel):
-  customer_name: str
+@app.post("/tasks")
+def create_task(body: TaskCreate):
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="title cannot be empty")
 
-@app.post("/orders")
-def create_order(order: OrderCreate):
-  name = order.customer_name.strip()
-  if not name:
-    raise HTTPException(status_code=400, detail="customer_name is required")
+    created_at = datetime.utcnow().isoformat()
 
-  created_at = datetime.utcnow()
-  with engine.begin() as conn:
-    res = conn.execute(
-      text("INSERT INTO orders (customer_name, created_at) VALUES (:name, :created_at) RETURNING id;"),
-      {"name": name, "created_at": created_at},
-    )
-    order_id = res.scalar_one()
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tasks (title, created_at) VALUES (%s, %s) RETURNING id;",
+                (title, datetime.utcnow()),
+            )
+            row = cur.fetchone()
+            task_id = int(row["id"])
+        conn.commit()
 
-  event = {
-    "event_type": "order_created",
-    "order_id": order_id,
-    "customer_name": name,
-    "created_at": created_at.isoformat(),
-  }
+    event = {
+        "event_type": "task_created",
+        "task_id": task_id,
+        "title": title,
+        "created_at": created_at,
+    }
 
-  if producer:
-    try:
-      producer.send(KAFKA_TOPIC, event)
-      producer.flush(2)
-    except Exception:
-      # nie wywalamy requesta, tylko sygnalizujemy brak kafki w odpowiedzi
-      return {"id": order_id, "customer_name": name, "created_at": created_at.isoformat(), "event_published": False}
+    producer = get_producer()
+    published = False
+    if producer is not None:
+        producer.send(KAFKA_TOPIC, event)
+        producer.flush(timeout=10)
+        published = True
 
-  return {"id": order_id, "customer_name": name, "created_at": created_at.isoformat(), "event_published": producer is not None}
+    return {
+        "id": task_id,
+        "title": title,
+        "created_at": created_at,
+        "event_published": published,
+    }
 
-@app.get("/orders")
-def list_orders():
-  with engine.begin() as conn:
-    rows = conn.execute(text("SELECT id, customer_name, created_at FROM orders ORDER BY id DESC;")).all()
-
-  return [{"id": r.id, "customer_name": r.customer_name, "created_at": r.created_at.isoformat()} for r in rows]
-
-@app.get("/events")
-def list_events():
-  with engine.begin() as conn:
-    rows = conn.execute(text("SELECT id, order_id, event_type, payload, created_at FROM order_events ORDER BY id DESC;")).all()
-
-  return [
-    {"id": r.id, "order_id": r.order_id, "event_type": r.event_type, "payload": r.payload, "created_at": r.created_at.isoformat()}
-    for r in rows
-  ]
+@app.get("/tasks/events")
+def list_events(limit: int = 20) -> List[Dict[str, Any]]:
+    limit = max(1, min(limit, 200))
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, task_id, event_type, payload, created_at "
+                "FROM task_events ORDER BY id DESC LIMIT %s;",
+                (limit,),
+            )
+            rows = cur.fetchall()
+    for r in rows:
+        r["created_at"] = r["created_at"].isoformat()
+    return rows
